@@ -114,47 +114,16 @@ public class RSNetworkCellInventory implements StorageCell {
      * 同网络单主单元表：避免<b>两个单元绑定同一个 RS 网络</b>时被 AE2 当成两个独立存储源，
      * 从而把同一份 RS 内容重复计入（幻影数量 / 重复计数 / 提取错乱）——这正是「两个单元绑同网络放进驱动器」的严重 bug。
      * <p>
-     * 以 (维度 + 方块坐标) 为键，记录当前<b>唯一生效</b>的主单元（primary）。只有主单元向 AE2 暴露 RS 内容；
-     * 同一网络上的其余单元进入「闲置 (inert)」：不读取、不写入、不注册监听，仅打日志 + tooltip 提示。
-     * <p>
-     * 键由绑定数据 (dim + blockpos) 构成，与 AE2 的 host 无关；用 {@link WeakReference} 持有主单元，
-     * 主单元被驱动器卸载并 GC 后条目自动失效，另一个同网络单元可在下次重试时接管，无需玩家重插拔。
+     * 去重键直接用解析得到的 {@code Network} <b>实例本身</b>（对象身份）。同一 RS 网络的所有节点
+     * {@code node.getNetwork()} 返回的是同一个 {@code Network} 实例，因此绑定到该网络不同方块的多个 cell
+     * 会得到同一个去重键 —— 去重单位是 RS 网络，不是绑定方块。
+     * 用 WeakHashMap 让键（Network 实例）弱引用：网络被 RS 拆除、实例可被 GC 时，对应条目自动消失，不泄漏。
+     * 值用 {@link WeakReference} 持有主单元，主单元被驱动器卸载并 GC 后条目自动失效，
+     * 另一个同网络单元可在下次重试时接管，无需玩家重插拔。
      * host==null 的预览单元（物品渲染 / 创造栏等非网格上下文）不参与抢占，避免它们抢走主单元导致真正装入驱动器的单元失效。
      */
-    private static final Map<NetworkKey, WeakReference<RSNetworkCellInventory>> PRIMARY =
-            new ConcurrentHashMap<>();
-
-    /** 同网络单主表的键：(维度, 方块坐标)。 */
-    private static final class NetworkKey {
-        final ResourceLocation dim;
-        final long pos;
-
-        NetworkKey(ResourceLocation dim, long pos) {
-            this.dim = dim;
-            this.pos = pos;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof NetworkKey other)) {
-                return false;
-            }
-            return pos == other.pos && dim.equals(other.dim);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * dim.hashCode() + Long.hashCode(pos);
-        }
-
-        @Override
-        public String toString() {
-            return dim + "@" + pos;
-        }
-    }
+    private static final Map<Network, WeakReference<RSNetworkCellInventory>> PRIMARY =
+            new WeakHashMap<>();
 
     /** 由 {@link com.ae2rsbridge.AE2RSBridge} 在服务端刻事件（{@code ServerTickEvent.Post}）中调用。 */
     public static void tickPending(MinecraftServer server) {
@@ -208,42 +177,79 @@ public class RSNetworkCellInventory implements StorageCell {
      * </ul>
      * 预览单元（host==null）不会调用本方法。
      */
-    private void tryClaim() {
-        if (bound == null || dimLoc == null) {
+    /**
+     * 在同网络单主表中抢占 RS 网络 {@code net}（实例身份）的主单元。
+     * <ul>
+     *   <li>网络空闲 → 本单元成为 primary，正常暴露内容。</li>
+     *   <li>网络已被另一存活单元占用 → 本单元进入 <b>inert</b>：不读不写不监听，避免 AE2 把同一 RS 内容重复计入。</li>
+     *   <li>原记录指向已 GC 的主单元 → 视为空闲，本单元接管。</li>
+     * </ul>
+     * 保活 {@link #claimedNet}：每次抢占先释放与本次不同的旧槽位，防止悬挂占用与泄漏。
+     * 预览单元（host==null）不会调用本方法。
+     */
+    private void tryClaim(@Nullable Network net) {
+        if (isPreview) {
             return;
         }
-        NetworkKey key = new NetworkKey(dimLoc, bound.asLong());
+        if (net == null) {
+            return;
+        }
         synchronized (PRIMARY) {
-            WeakReference<RSNetworkCellInventory> ref = PRIMARY.get(key);
+            // 先释放与本次不同的旧槽位（键切换时清理，避免悬挂占用）。
+            if (claimedNet != null && claimedNet != net) {
+                WeakReference<RSNetworkCellInventory> old = PRIMARY.get(claimedNet);
+                if (old != null && old.get() == this) {
+                    PRIMARY.remove(claimedNet);
+                }
+                claimedNet = null;
+                this.isPrimary = false;
+            }
+            WeakReference<RSNetworkCellInventory> ref = PRIMARY.get(net);
             RSNetworkCellInventory prim = (ref == null) ? null : ref.get();
             if (prim == null) {
-                PRIMARY.put(key, new WeakReference<>(this));
+                PRIMARY.put(net, new WeakReference<>(this));
+                this.claimedNet = net;
                 this.isPrimary = true;
                 this.isInert = false;
             } else if (prim == this) {
+                this.claimedNet = net;
                 this.isPrimary = true;
                 this.isInert = false;
             } else {
+                // 同网络已被另一单元占用：释放可能持有的旧槽位，本单元进入闲置。
+                if (claimedNet != null) {
+                    WeakReference<RSNetworkCellInventory> c = PRIMARY.get(claimedNet);
+                    if (c != null && c.get() == this) {
+                        PRIMARY.remove(claimedNet);
+                    }
+                    claimedNet = null;
+                }
                 this.isPrimary = false;
                 this.isInert = true;
                 LOGGER.warn("[rs2ae_cell] 单元绑定的 RS 网络 {} 已被另一个单元占用"
-                        + "（同一 RS 网络只能有一个单元生效，防重复计入）；本单元进入闲置状态", key);
+                        + "（同一 RS 网络只能有一个单元生效，防重复计入）；本单元进入闲置状态", net);
             }
         }
     }
 
+    /** 无参重载：以本单元已解析的网络抢占（解析前 this.network 为 null → 不抢占）。 */
+    private void tryClaim() {
+        tryClaim(this.network);
+    }
+
     /** 单元从驱动器卸载时释放主单元身份，使同网络的其它单元可接管。 */
     private void releaseClaim() {
-        if (bound == null || dimLoc == null) {
-            return;
-        }
-        NetworkKey key = new NetworkKey(dimLoc, bound.asLong());
         synchronized (PRIMARY) {
-            WeakReference<RSNetworkCellInventory> ref = PRIMARY.get(key);
-            if (ref != null && ref.get() == this) {
-                PRIMARY.remove(key);
+            if (claimedNet != null) {
+                WeakReference<RSNetworkCellInventory> ref = PRIMARY.get(claimedNet);
+                if (ref != null && ref.get() == this) {
+                    PRIMARY.remove(claimedNet);
+                }
+                claimedNet = null;
             }
         }
+        this.isPrimary = false;
+        this.isInert = false;
     }
 
     @Nullable private final ISaveProvider host;
@@ -270,6 +276,8 @@ public class RSNetworkCellInventory implements StorageCell {
     private boolean isPrimary = false;
     /** 是否闲置：欲抢占但同网络已被另一主单元占用。闲置单元不读不写不监听，避免 AE2 双计数。 */
     private boolean isInert = false;
+    /** 本单元当前在 {@link #PRIMARY} 中占用的去重槽位（RS 网络实例）；释放 / 改键时据此清理，避免悬挂占用。 */
+    @Nullable private Network claimedNet = null;
 
     public RSNetworkCellInventory(ItemStack is, @Nullable ISaveProvider host) {
         this.host = host;
@@ -337,15 +345,6 @@ public class RSNetworkCellInventory implements StorageCell {
 
     private void resolveNetwork(@Nullable MinecraftServer server) {
         try {
-            // 每次解析都重新尝试抢占：若原主单元已卸载 GC，闲置单元可在此接管并成为主单元。
-            if (!isPreview) {
-                tryClaim();
-            }
-            if (isInert) {
-                // 同网络仍被占用：保持入队，等原主单元卸载后再接管。本单元不连接 RS、不注册监听。
-                registerPending();
-                return;
-            }
             if (bound == null) {
                 LOGGER.warn("[rs2ae_cell] resolveNetwork: 未绑定 RS 网络方块，无法解析");
                 return;
@@ -421,6 +420,16 @@ public class RSNetworkCellInventory implements StorageCell {
                 registerPending();
                 LOGGER.warn("[rs2ae_cell] resolveNetwork: 在 {} 处找到 RS 能力，但其网络节点尚未加入 RS 网络"
                         + "（控制器未连接？），将定时重试", bound);
+                return;
+            }
+            // ★ 去重关键：按「RS 网络实例身份」抢占主单元（同一网络的不同方块绑定解析到同一 Network 实例，
+            //   故得到同一去重键，保证仅一个 cell 暴露内容，彻底杜绝终端数量翻倍）。
+            if (!isPreview) {
+                tryClaim(net);
+            }
+            if (isInert) {
+                // 同网络已被另一单元占用：本单元不连网、不注册监听，保持待重试以便对方卸载后接管。
+                registerPending();
                 return;
             }
             if (net == this.network) {
